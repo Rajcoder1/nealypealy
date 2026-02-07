@@ -2,14 +2,15 @@ import math
 import time
 import os
 from datetime import datetime
-from numba import njit, prange, set_num_threads, get_num_threads
-from multiprocessing import Pool, cpu_count
+from numba import njit
+from multiprocessing import get_context
 
 # ============================================================
 # SETTINGS
 # ============================================================
+CORES = os.cpu_count()  # automatically use all available CPU cores
 TARGET = 1_000_000_000_000
-BATCH_SIZE = 10_000_000      # adjust for memory/performance
+BATCH_SIZE = 10_000_000      # reduce while testing
 STATE_FILE = "expedition_progress.txt"
 LOG_FILE = "expedition_log.txt"
 
@@ -43,55 +44,85 @@ tailT = tailF = tailPF = 0
 tailT_start = tailF_start = tailPF_start = 0
 
 # ============================================================
-# NUMBA PARALLELIZED FUNCTION
+# NUMBA CORE
 # ============================================================
-@njit(parallel=True)
-def process_batch_parallel(start, end, IS_SQUARE, IS_PRIME):
-    n = end - start + 1
+@njit
+def process_batch(start, end, IS_SQUARE, IS_PRIME):
+    maxT = maxF = maxPF = maxSum = 0
+    maxT_n = maxF_n = maxPF_n = maxSum_n = 0
 
-    maxT_arr = [0] * n
-    maxF_arr = [0] * n
-    maxPF_arr = [0] * n
-    maxSum_arr = [0] * n
+    currT = currF = currPF = 0
+    currT_s = currF_s = currPF_s = 0
 
-    maxT_n_arr = [0] * n
-    maxF_n_arr = [0] * n
-    maxPF_n_arr = [0] * n
-    maxSum_n_arr = [0] * n
+    leadingT = leadingF = leadingPF = 0
+    trailingT = trailingF = trailingPF = 0
+    trailingT_s = trailingF_s = trailingPF_s = 0
 
-    for idx in prange(n):
-        i = start + idx
+    first = True
+
+    for i in range(start, end + 1):
         x = i * i
         s = 0
         while x:
             s += x % 10
             x //= 10
 
-        # digit sum
-        if s > maxSum_arr[idx]:
-            maxSum_arr[idx] = s
-            maxSum_n_arr[idx] = i
+        if s > maxSum:
+            maxSum = s
+            maxSum_n = i
 
-        # sequences
         if IS_SQUARE[s]:
-            maxT_arr[idx] = 1
-            maxT_n_arr[idx] = i
+            if currT == 0:
+                currT_s = i
+            currT += 1
+            currF = 0
+            currPF = 0
         else:
-            maxF_arr[idx] = 1
-            maxF_n_arr[idx] = i
+            if currF == 0:
+                currF_s = i
+            currF += 1
+            currT = 0
+
             if IS_PRIME[s]:
-                maxPF_arr[idx] = 1
-                maxPF_n_arr[idx] = i
+                if currPF == 0:
+                    currPF_s = i
+                currPF += 1
+            else:
+                currPF = 0
 
-    # reduce to single max values
-    maxT = max(maxT_arr); maxT_n = maxT_n_arr[maxT_arr.index(maxT)]
-    maxF = max(maxF_arr); maxF_n = maxF_n_arr[maxF_arr.index(maxF)]
-    maxPF = max(maxPF_arr); maxPF_n = maxPF_n_arr[maxPF_arr.index(maxPF)]
-    maxSum = max(maxSum_arr); maxSum_n = maxSum_n_arr[maxSum_arr.index(maxSum)]
+        if currT > maxT:
+            maxT = currT
+            maxT_n = currT_s
+        if currF > maxF:
+            maxF = currF
+            maxF_n = currF_s
+        if currPF > maxPF:
+            maxPF = currPF
+            maxPF_n = currPF_s
 
-    # return simple result for handshake
-    return (maxT, maxT_n, maxF, maxF_n, maxPF, maxPF_n, maxSum, maxSum_n,
-            maxT, maxF, maxPF, maxT, maxF, maxPF, maxT, maxF, maxPF)  # placeholders for leading/trailing
+        if first:
+            leadingT = currT
+            leadingF = currF
+            leadingPF = currPF
+            first = False
+
+        trailingT = currT
+        trailingF = currF
+        trailingPF = currPF
+        trailingT_s = currT_s
+        trailingF_s = currF_s
+        trailingPF_s = currPF_s
+
+    return (
+        maxT, maxT_n,
+        maxF, maxF_n,
+        maxPF, maxPF_n,
+        maxSum, maxSum_n,
+        leadingT, leadingF, leadingPF,
+        trailingT, trailingT_s,
+        trailingF, trailingF_s,
+        trailingPF, trailingPF_s
+    )
 
 # ============================================================
 # STATE IO
@@ -138,7 +169,34 @@ def apply_handshake(res):
     global gMaxPF, gMaxPF_n, gLargeSum, gLargeSum_n
     global tailT, tailT_start, tailF, tailF_start, tailPF, tailPF_start
 
-    maxT, maxT_n, maxF, maxF_n, maxPF, maxPF_n, maxSum, maxSum_n, *_ = res
+    (
+        maxT, maxT_n,
+        maxF, maxF_n,
+        maxPF, maxPF_n,
+        maxSum, maxSum_n,
+        leadingT, leadingF, leadingPF,
+        trailingT, trailingT_s,
+        trailingF, trailingF_s,
+        trailingPF, trailingPF_s
+    ) = res
+
+    if tailT > 0 and leadingT > 0:
+        c = tailT + leadingT
+        if c > gMaxT:
+            gMaxT = c
+            gMaxT_n = tailT_start
+
+    if tailF > 0 and leadingF > 0:
+        c = tailF + leadingF
+        if c > gMaxF:
+            gMaxF = c
+            gMaxF_n = tailF_start
+
+    if tailPF > 0 and leadingPF > 0:
+        pc = tailPF + leadingPF
+        if pc > gMaxPF:
+            gMaxPF = pc
+            gMaxPF_n = tailPF_start
 
     if maxT > gMaxT:
         gMaxT, gMaxT_n = maxT, maxT_n
@@ -148,6 +206,10 @@ def apply_handshake(res):
         gMaxPF, gMaxPF_n = maxPF, maxPF_n
     if maxSum > gLargeSum:
         gLargeSum, gLargeSum_n = maxSum, maxSum_n
+
+    tailT, tailT_start = trailingT, trailingT_s
+    tailF, tailF_start = trailingF, trailingF_s
+    tailPF, tailPF_start = trailingPF, trailingPF_s
 
 # ============================================================
 # REPORTING
@@ -174,7 +236,7 @@ def report(batch_time):
 # ============================================================
 def process_subbatch(args):
     start, end = args
-    return process_batch_parallel(start, end, IS_SQUARE, IS_PRIME)
+    return process_batch(start, end, IS_SQUARE, IS_PRIME)
 
 # ============================================================
 # MAIN
@@ -184,29 +246,25 @@ def main():
 
     load_progress()
 
-    # Use all available CPU cores
-    num_cores = cpu_count()
-    set_num_threads(num_cores)
-    print(f"Numba will use {get_num_threads()} threads per process.")
-    print(f"Python multiprocessing will use {num_cores} processes.")
-
     print("=== THE GRAND EXPEDITION: 1 TRILLION ===")
     print(f"Resuming at n = {currentN + 1:,}")
 
     # warm up JIT
-    process_batch_parallel(1, 10, IS_SQUARE, IS_PRIME)
+    process_batch(1, 10, IS_SQUARE, IS_PRIME)
 
-    pool = Pool(num_cores)
+    # use spawn context to avoid OpenMP fork crash
+    ctx = get_context("spawn")
+    pool = ctx.Pool(CORES)
 
     while currentN < TARGET:
         start = currentN + 1
         end = min(currentN + BATCH_SIZE, TARGET)
 
-        # split batch across processes
-        chunk_size = (end - start + 1) // num_cores
+        # split batch across cores
+        chunk_size = (end - start + 1) // CORES
         sub_batches = [
-            (start + i*chunk_size, start + (i+1)*chunk_size - 1 if i < num_cores-1 else end)
-            for i in range(num_cores)
+            (start + i*chunk_size, start + (i+1)*chunk_size - 1 if i < CORES-1 else end)
+            for i in range(CORES)
         ]
 
         t0 = time.time()
